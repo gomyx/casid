@@ -1,97 +1,56 @@
 # casid
 
-I wrote casid after the third time entrypoint report in Dockerfiles broke a release; it is one Python file.
+SQLite health checker: casid opens a database read only and reports the things that tend to hurt after an application has been running for months.
 
-casid - entrypoint report for Dockerfiles, in Python
-
-
-## Documentation
-
-- [Usage guide](./USAGE.md): commands, flags and exit codes
-- [Design notes](./DESIGN.md): scope and the decisions behind the output format
-- [FAQ](./FAQ.md): common questions about entrypoint report
-- [Changelog](./CHANGELOG.md): what changed in each release
-- [Examples](./EXAMPLES.md): sample inputs and the reports they produce
-- [Releases](https://github.com/gomyx/casid/releases) and [wiki](https://github.com/gomyx/casid/wiki)
-
-## Motivation
-
-Background. The latest tag is mutable and breaks reproducible builds. On top of that, each RUN line creates a layer, so cleanup in a later line does not shrink the image.
-
-## Running it
+## Run it
 
 ```sh
-python -m casid sample.docker
+casid app.db
 ```
 
-From code:
-
-```python
-from main import run
-
-code = run(["--format ndjson", "sample.docker"])
-raise SystemExit(code)
+```
+journal mode        delete   (writers block readers; consider WAL)
+foreign keys        3 orphaned rows in order_items
+free pages          38% of file is empty space
+page size           1024     (4096 suits this filesystem)
+planner statistics  never gathered
+largest table       events, 1.9 GB of 2.4 GB
 ```
 
-Exit codes: 0 clean, 1 findings, 2 unreadable input.
+## Reading each line
 
-## What it catches
+**Journal mode.** The rollback journal makes a writer exclude everyone. Write ahead logging lets readers carry on. It creates two extra files beside the database and does not work over network shares.
 
-- ADD auto-extracts local tar archives while COPY does not.
-- Shell-form CMD runs under /bin/sh -c and does not receive signals directly.
-- Build arguments declared before FROM are only visible to FROM lines.
-- A .dockerignore file controls what reaches the build context.
+**Orphans.** SQLite enforces foreign keys only when a connection turns them on with `PRAGMA foreign_keys=ON`. Many applications never do, so broken references accumulate without an error.
 
-## Getting it
+**Free space.** Deleting rows does not shrink the file. `VACUUM` does, but it needs spare disk roughly the size of the database and an exclusive lock while it works.
 
-```sh
-pip install git+https://github.com/gomyx/casid
-```
+**Statistics.** Without `ANALYZE` the query planner guesses at table sizes, and a guess that was fine with a hundred rows can be poor with ten million.
 
-Single file, standard library only. Works on Python 3.10 or newer.
+## Installing
 
-## Flags
+Any Python 3.10 build that includes the `sqlite3` module will do. Drop `casid.py` where you like; there is nothing to configure.
 
-| Option | Effect |
-|---|---|
-| `--limit N` | inspect at most N instructions |
-| `--silent` | suppress output; rely on the exit code |
-| `--write` | save a repaired copy as <input>.fixed |
+## Options
 
-## Known gaps
+`--quick` skips the orphan scan and table sizing, which are the slow parts. `--script` prints the SQL that would address each finding and runs none of it. `--json` is there for monitoring. `--busy-timeout 5000` waits for a lock instead of failing immediately.
 
-Malformed instructions are flagged, not repaired.
+## Safety
 
-## Helping out
+The file is opened through a URI with `mode=ro`. A database in WAL mode may still need its `-shm` file to be writable for any reader, so on a read only mount casid asks you to add `--immutable`. Use that only when you are sure no other process is writing, otherwise the answers can be garbage.
 
-If it mis-reports something, attach the input; that is all I need.
+Never copy a live database with `cp`. Take a snapshot with `sqlite3 app.db ".backup snap.db"` and inspect the copy if you want to be completely hands off.
 
-## Notes on Dockerfiles
+## Exit status
 
-The latest tag is mutable and breaks reproducible builds. Each RUN line creates a layer, so cleanup in a later line does not shrink the image. ADD auto-extracts local tar archives while COPY does not. Shell-form CMD runs under /bin/sh -c and does not receive signals directly. Build arguments declared before FROM are only visible to FROM lines. A .dockerignore file controls what reaches the build context.
+0 for nothing to report, 1 for advice, 2 for damage found by `integrity_check`. A 2 means stop writing and restore from backup; no flag here repairs corruption.
 
-## Sample output
+## Beyond its reach
 
-```
-casid [pass] instruction #1: the latest tag is mutable and breaks reproducible builds
-casid [repair] instruction #2: each RUN line creates a layer, so cleanup in a later line do
-casid [repair] instruction #3: ADD auto-extracts local tar archives while COPY does not
-casid [pass] instruction #4: shell-form CMD runs under /bin/sh -c and does not receive si
-casid [pass] instruction #5: build arguments declared before FROM are only visible to FRO
-casid [repair] instruction #6: a .dockerignore file controls what reaches the build context
-casid [note] instruction #7: the latest tag is mutable and breaks reproducible builds
-casid [repair] instruction #8: each RUN line creates a layer, so cleanup in a later line do
-casid [note] instruction #9: ADD auto-extracts local tar archives while COPY does not
-```
+Slow queries depend on the statements your program sends, and a file on disk does not record them. Turn on tracing in your application and run `EXPLAIN QUERY PLAN` on what it finds. Encrypted databases cannot be read without the matching extension and are reported as not a database.
 
-## Tests
+## Acting on the advice
 
-Each rule has a fixture under tests/ and an expected report; the runner diffs them exactly. A fixed bug gets a new fixture.
+Switching to WAL is a single statement, `PRAGMA journal_mode=WAL`, and it persists in the file. Afterwards watch the size of the `-wal` companion: a reader that holds a transaction open for hours prevents checkpoints and lets it grow without bound.
 
-## Choices made
-
-Ambiguity is reported, never guessed. Output is ordered and reproducible. Strict by default, with flags to loosen.
-
-## History
-
-- v0.1.0: initial tagged release.
+Before turning on foreign key enforcement, repair the orphans, or the first update touching those rows will fail at an awkward moment. Running `ANALYZE` is safe at any time and finishes in seconds for most application databases; schedule it after large imports.
